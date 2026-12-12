@@ -1,0 +1,45 @@
+name: ESPHome example
+
+on:
+  push:
+    paths:
+      - firmwares/esphome-example.yaml
+      - .github/workflows/esphome.yml
+  pull_request:
+    paths:
+      - firmwares/esphome-example.yaml
+      - .github/workflows/esphome.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: esphome-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.cache/esphome
+            ~/.platformio
+          key: esphome-${{ hashFiles('firmwares/esphome-example.yaml') }}
+      - run: pip install "esphome==2026.11.3"
+      - name: Prepare config
+        run: |
+          sed \
+            -e 's/!secret ota_password/ci-password/' \
+            -e 's/!secret wifi_ssid/ci-ssid/' \
+            -e 's/!secret wifi_password/ci-password/' \
+            firmwares/esphome-example.yaml > "$RUNNER_TEMP/esphome.yaml"
+      - run: esphome config "$RUNNER_TEMP/esphome.yaml"
+      - run: esphome compile "$RUNNER_TEMP/esphome.yaml"

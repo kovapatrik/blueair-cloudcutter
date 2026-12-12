@@ -1,10 +1,14 @@
 # ESPHome configuration example for the BlueAir purifier.
 #
-# Replace this placeholder with a working configuration for your board, then
-# build the OTA image and copy it into this folder:
+# Build it locally, then flash it with the tool below. The pin map and basic
+# peripherals are hardware-confirmed; the mode state machine and safety layers
+# are not (see Status at the end):
 #
 #   esphome compile esphome-example.yaml
 #   cp <build-dir>/firmware.bin firmwares/
+#
+# The build needs firmwares/secrets.yaml with ota_password, wifi_ssid and
+# wifi_password; see firmwares/README.md.
 #
 # Pass only the filename to the tool:
 #
@@ -16,10 +20,18 @@
 # particulate sensor (speaks the PM1006 protocol), 24C32A EEPROM, ICMAN SC02A
 # capacitive touch front-end.
 #
-# Pin map, timings and thresholds are all derived from the stock firmware and
-# then confirmed on hardware; the derivations are written up in
-# ../21-gpio-mapping.md. Items marked [GAP] are stock behaviour deliberately
-# not reproduced here.
+# Pin map, timings and thresholds are derived from the stock firmware.
+#
+# Home Assistant exposes a Mode select (Standby / Manual / Auto / Night), the
+# fan percentage, and services:
+#   esphome.air_purifier_set_mode         mode_name: Standby|Manual|Auto|Night
+#   esphome.air_purifier_set_fan_speed    percentage: 0-100
+#   esphome.air_purifier_reset_filter
+#   esphome.air_purifier_reset_fault
+#
+# Safety: the fan current is checked against a latch, the tachometer against a
+# stall, and PM2.5 data goes stale after 120 s. Auto and mode changes ramp the
+# duty at 10 %/s.
 
 substitutions:
   name: air-purifier
@@ -36,7 +48,6 @@ substitutions:
   # 100 % 1.51 V.
   overcurrent_volts: "1.72"
 
-  # --- Filter life ---------------------------------------------------------
   # Dust capacity in micrograms. Firmware constant selected by type byte 0x1B
   # (7 / 8 / 9 / 12 million for types 1-4); this unit is type 1, the same byte
   # that selects the motor RPM table and the overcurrent limit.
@@ -49,6 +60,12 @@ esphome:
     then:
       # The particulate sensor is power-gated on Q1 and needs a warm-up.
       - output.turn_on: sensor_power
+      # Restore the fan if the unit was running when power was lost. Standby
+      # (mode 0) resolves to duty 0, so this is a no-op on a cold start.
+      - lambda: |-
+          if (id(main_fan).state) id(applied_duty) = id(main_fan).speed;
+      - script.execute: sync_fan
+      - script.execute: apply_lamps
 
 esp32:
   board: esp32dev
@@ -77,6 +94,35 @@ logger:
 
 api:
   reboot_timeout: 0s
+  actions:
+    - action: set_mode
+      variables:
+        mode_name: string
+      then:
+        - script.execute:
+            id: set_mode
+            target: !lambda 'return mode_name;'
+    - action: set_fan_speed
+      variables:
+        percentage: float
+      then:
+        - lambda: |-
+            float p = percentage;
+            if (!std::isfinite(p)) return;
+            if (p < 0.0f) p = 0.0f;
+            if (p > 100.0f) p = 100.0f;
+            if (p > id(fan_max_duty)) p = id(fan_max_duty);
+            id(manual_duty) = p;
+            id(mode) = 1;
+            id(auto_last_pm) = -1.0f;
+        - script.execute: sync_fan
+        - script.execute: apply_lamps
+    - action: reset_filter
+      then:
+        - script.execute: reset_filter
+    - action: reset_fault
+      then:
+        - script.execute: reset_fan_fault
 
 ota:
   - platform: esphome
@@ -94,7 +140,6 @@ web_server:
   port: 80
 
 
-# ---------------------------------------------------------------------------
 # AiP6120 10-channel serial driver (GPIO23 = DATA, GPIO25 = CLK)
 #
 # Channel = Q number on the datasheet. Outputs are N-channel open drain, so
@@ -107,7 +152,6 @@ web_server:
 #   Q5  panel lamp "Speed 2"         Q10  fan enable
 #
 # All lamps are gated by the Panel Brightness PWM, which feeds the COM rail.
-# ---------------------------------------------------------------------------
 globals:
   # Accumulated particulate mass captured, in micrograms. Persisted to NVS,
   # so it survives reboots -- the stock counter in the EEPROM is left alone.
@@ -122,6 +166,110 @@ globals:
     type: int
     restore_value: false
     initial_value: '0'
+
+  # Same four states the stock state machine dispatches on:
+  #   0 standby, 1 manual, 2 auto, 3 night.
+  - id: mode
+    type: int
+    restore_value: true
+    initial_value: '0'
+  # Mode to return to when standby is left.
+  - id: prev_mode
+    type: int
+    restore_value: true
+    initial_value: '1'
+  # Manual fan duty in percent.
+  - id: manual_duty
+    type: float
+    restore_value: true
+    initial_value: '0'
+  # True while a script is setting the fan, so the fan callbacks do not treat
+  # it as a user override.
+  - id: suppress_mode_change
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  # Last PM2.5 value used by auto mode, for the stock-style hysteresis.
+  - id: auto_last_pm
+    type: float
+    restore_value: false
+    initial_value: '-1'
+  # millis() of the last PM reading. Auto mode and filter accounting treat a
+  # reading older than two minutes as missing: ESPHome repeats the last value
+  # forever when a sensor stops answering, which would freeze the duty.
+  - id: last_pm_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # Duty the fan should reach, and the duty last commanded by sync_fan.
+  # applied_duty is the ramp position, not the entity's latest user request.
+  - id: target_duty
+    type: float
+    restore_value: false
+    initial_value: '0'
+  - id: applied_duty
+    type: float
+    restore_value: false
+    initial_value: '0'
+  # Hard ceiling for every mode. 100 leaves the full range available.
+  - id: fan_max_duty
+    type: float
+    restore_value: true
+    initial_value: '100'
+  # Latched fan fault (overcurrent or stall).
+  - id: fan_fault
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  - id: fault_reason
+    type: std::string
+    restore_value: true
+    initial_value: '""'
+  - id: stall_count
+    type: int
+    restore_value: false
+    initial_value: '0'
+  - id: night_brightness
+    type: float
+    restore_value: true
+    initial_value: '30'
+  - id: normal_brightness
+    type: float
+    restore_value: true
+    initial_value: '100'
+  # Whether the panel was on before Night mode dimmed it. Restores an off panel
+  # instead of forcing it on at the stale daytime brightness.
+  - id: normal_panel_on
+    type: bool
+    restore_value: true
+    initial_value: 'true'
+  # Duty cap applied in night mode, in percent.
+  - id: night_max_duty
+    type: float
+    restore_value: true
+    initial_value: '34'
+  - id: night_active
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: status_led_was_on
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: child_lock
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  # Set when the ionizer interlock turns the ionizer off with the fan, so a
+  # later fan start can restore the user's choice.
+  - id: ionizer_resume
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: ionizer_was_on
+    type: bool
+    restore_value: false
+    initial_value: 'false'
 
 aip6120:
   - id: driver
@@ -168,8 +316,6 @@ output:
     aip6120_id: driver
     channel: 8
 
-  # --- Fan PWM --------------------------------------------------------------
-  # --- LEDC channel/timer assignment ----------------------------------------
   # LEDC channels are paired onto shared timers: timer = (channel % 8) / 2,
   # so ch0+ch1 -> timer0, ch2+ch3 -> timer1, ch4+ch5 -> timer2, ch6+ch7 ->
   # timer3. Two channels on the same timer CANNOT have different frequencies --
@@ -199,20 +345,10 @@ output:
     pin: GPIO33
     channel: 0
     frequency: 15000Hz
-    # min_power/max_power deliberately NOT set. ESPHome maps them as
-    #     duty = min_power + slider * (max_power - min_power)
-    # so min_power: 0.01 + max_power: 0.91 made slider % != duty %:
-    # slider 51 % gave 46.9 % duty, slider 91 % gave 82.9 %, and the slider
-    # topped out at 91 %. Leaving both unset makes slider % == duty % exactly,
-    # which is what a free 0-100 % control should do and what the fan speed
-    # presets below assume.
-    #
-    # Note stock never exceeded 91 % duty. If Fan Current at 100 % turns out
-    # high, add `max_power: 0.91` back -- but then re-check the preset script,
-    # because it will rescale the slider again.
+    # Slider percent is duty percent: min_power/max_power are deliberately
+    # unset. Auto mode never exceeds 65.5 %; manual may reach 100 %.
     zero_means_zero: true
 
-  # --- LED PWM (LEDC, 5 kHz, 13-bit in stock) -------------------------------
   # Colour order confirmed on hardware.
   #
   # The RGB ring is the Air Quality Indicator. Its colours come from an
@@ -250,18 +386,23 @@ output:
     channel: 6
     frequency: 5000Hz
 
-# ---------------------------------------------------------------------------
-# Fan
+# The stock firmware only exposes four discrete speeds:
 #
-# Deliberately NOT reproducing stock behaviour here. Stock exposed four
-# discrete presets cycled by a button -- duty 1, 11, 51 and 91 %, which line up
-# with the panel lamps as Sleep / Speed 1 / Speed 2 / Speed 3. This gives a
-# continuous 0-100 % slider instead.
+#   speed 0    off
+#   speed 1    10.3 % duty   panel: no speed lamp
+#   speed 11   17.1 % duty   panel: Speed 1
+#   speed 51   34.2 % duty   panel: Speed 2
+#   speed 91   65.5 % duty   panel: Speed 3 (stock maximum)
 #
-# The slider is a true 0-100 % duty control (see the fan_pwm output above).
-# Stock never went past 91 % duty; that cap is not applied here, so watch Fan
-# Current at 100 % before leaving it there long-term.
-# ---------------------------------------------------------------------------
+# The duty values come from the firmware's fan curve (PWM anchors 105 / 175 /
+# 350 / 670 out of 1023). This config keeps those as the starting point but the
+# manual slider is continuous: any duty from 0 to 100 % is valid, and the panel
+# lights the nearest stock speed lamp. The fan pad still snaps to the stock
+# presets for anyone using the physical buttons.
+#
+# This entity's percentage is the output duty. Auto mode overrides the slider
+# and drives its own curve from PM2.5; the slider then shows the duty auto
+# picked.
 fan:
   - platform: speed
     id: main_fan
@@ -269,30 +410,441 @@ fan:
     output: fan_pwm
     restore_mode: RESTORE_DEFAULT_OFF
     on_turn_on:
-      - output.turn_on: fan_enable
-      - script.execute: update_speed_lamps
+      # A latched fault must survive an accidental Home Assistant turn-on.
+      - lambda: |-
+          if (!id(fan_fault)) return;
+          ESP_LOGW("fan", "fault latched (%s), refusing start", id(fault_reason).c_str());
+          id(target_duty) = 0.0f;
+          id(applied_duty) = 0.0f;
+          id(suppress_mode_change) = true;
+          id(main_fan).turn_off().perform();
+          id(suppress_mode_change) = false;
+      - if:
+          condition:
+            lambda: 'return !id(fan_fault);'
+          then:
+            - output.turn_on: fan_enable
+            # A user turn-on is a manual request. A scripted ramp sets the
+            # suppress flag, so it does not fall through here.
+            - lambda: |-
+                if (id(suppress_mode_change)) return;
+                id(applied_duty) = id(main_fan).speed;
+                if (id(manual_duty) <= 0.5f) {
+                  id(manual_duty) = id(applied_duty) > 0.5f ? id(applied_duty) : 17.106f;
+                }
+                id(mode) = 1;
+            - if:
+                condition:
+                  lambda: 'return !id(suppress_mode_change);'
+                then:
+                  - script.execute: sync_fan
     on_turn_off:
       - output.turn_off: fan_enable
-      - script.execute: update_speed_lamps
+      - lambda: |-
+          if (id(suppress_mode_change)) return;
+          id(manual_duty) = 0.0f;
+          id(target_duty) = 0.0f;
+          id(applied_duty) = 0.0f;
+          if (id(mode) == 2 || id(mode) == 3) id(mode) = 1;
+      - script.execute: apply_lamps
+      - if:
+          condition:
+            lambda: 'return !id(suppress_mode_change);'
+          then:
+            - script.execute: sync_fan
     on_speed_set:
-      - script.execute: update_speed_lamps
+      - lambda: |-
+          if (id(suppress_mode_change)) return;
+          if (id(fan_fault)) {
+            id(suppress_mode_change) = true;
+            id(main_fan).turn_off().perform();
+            id(suppress_mode_change) = false;
+            return;
+          }
+          // The slider is the manual speed, so store exactly what was asked for,
+          // capped by the configured ceiling. A user move also takes the unit
+          // out of standby, auto or night, like pressing the fan pad does.
+          //
+          // Manual moves are not ramped: the fan entity writes the new PWM
+          // before this callback runs, so the first jump has already happened.
+          // Auto changes and mode transitions ramp in sync_fan.
+          float want = (float) x;
+          if (want > id(fan_max_duty)) want = id(fan_max_duty);
+          id(manual_duty) = want;
+          id(applied_duty) = want;
+          if (id(mode) != 1) id(mode) = 1;
+          if (want < (float) x) {
+            id(suppress_mode_change) = true;
+            auto call = id(main_fan).turn_on();
+            call.set_speed((int) (want + 0.5f));
+            call.perform();
+            id(suppress_mode_change) = false;
+          }
+      - script.execute: apply_lamps
+      # Restart sync so a ramp left over from Auto mode stops chasing its old
+      # target. The target now equals the duty the user just set.
+      - if:
+          condition:
+            lambda: 'return !id(suppress_mode_change);'
+          then:
+            - script.execute: sync_fan
 
-# ---------------------------------------------------------------------------
-# Panel feedback: light the speed lamp nearest the current fan percentage.
+# Firmware behaviour reproduced by the automation below:
 #
-# Boundaries are the midpoints between stock's own four duty presets
-# (1 / 11 / 51 / 91 %), so the lamp shows which stock mode the continuous
-# setting is closest to:
+#   Manual mode   one speed lamp, nearest to the current duty.
+#   Auto mode     the Auto lamp, fan duty follows PM2.5 continuously.
+#   Night mode    the Sleep lamp, panel dimmed, RGB ring off, fan capped.
+#   Standby       everything off.
+
+# Auto curve (stock anchors, PWM out of 1023):
 #
-#     off        no lamp
-#     1 - 5 %    Sleep
-#     6 - 30 %   Speed 1
-#     31 - 70 %  Speed 2
-#     71 %+      Speed 3
+#   PM2.5   0    105 -> 10.3 % duty
+#   PM2.5  10    175 -> 17.1 %
+#   PM2.5  26    350 -> 34.2 %
+#   PM2.5  50    670 -> 65.5 %
 #
-# Exactly one lamp at a time, matching how the original panel behaved.
-# ---------------------------------------------------------------------------
-# ---------------------------------------------------------------------------
+
+script:
+  # Filter reset -- stock does this on a long press of the fan pad.
+  - id: reset_filter
+    then:
+      - lambda: 'id(filter_used_ug) = 0.0f;'
+      - script.execute: apply_lamps
+      - logger.log:
+          format: "filter life reset"
+          level: INFO
+
+  # Shared entry point for the Mode select and the set_mode API action.
+  - id: set_mode
+    mode: restart
+    parameters:
+      target: string
+    then:
+      - lambda: |-
+          const int m = id(mode);
+          if (target == "Standby") {
+            if (m != 0) id(prev_mode) = m;
+            id(mode) = 0;
+          } else if (target == "Manual") {
+            id(mode) = 1;
+            if (id(manual_duty) <= 0.5f) id(manual_duty) = 17.106f;
+          } else if (target == "Auto") {
+            id(mode) = 2;
+            id(auto_last_pm) = -1.0f;
+          } else if (target == "Night") {
+            // Dim from the current daytime brightness, but do not overwrite it
+            // when Night is selected again.
+            if (m != 3) {
+              id(normal_panel_on) = id(panel_brightness).remote_values.is_on();
+              if (id(normal_panel_on)) {
+                id(normal_brightness) =
+                    id(panel_brightness).remote_values.get_brightness() * 100.0f;
+              }
+            }
+            id(mode) = 3;
+            if (id(manual_duty) <= 0.5f) id(manual_duty) = 17.106f;
+          } else {
+            ESP_LOGW("mode", "unknown mode '%s'", target.c_str());
+          }
+      - script.execute: sync_fan
+      - script.execute: apply_lamps
+
+  - id: reset_fan_fault
+    then:
+      - lambda: |-
+          id(fan_fault) = false;
+          id(fault_reason) = "";
+          id(oc_strikes) = 0;
+          id(stall_count) = 0;
+          ESP_LOGI("fan", "fault cleared");
+      - if:
+          condition:
+            lambda: 'return id(mode) != 0;'
+          then:
+            - script.execute: sync_fan
+
+  # Translate mode and manual duty into a fan duty and apply it.
+  - id: sync_fan
+    mode: restart
+    then:
+      - lambda: |-
+          const int m = id(mode);
+          float duty = 0.0f;
+
+          if (m == 2) {
+            float pm = id(pm2_5).state;
+            const bool fresh = id(last_pm_ms) != 0 &&
+                               (millis() - id(last_pm_ms)) < 120000u;
+            if (!fresh || std::isnan(pm) || pm < 0.0f) {
+              // Stock uses the speed-11 anchor (PWM 175) when there is no
+              // reading, rather than the curve's minimum.
+              id(auto_last_pm) = -1.0f;
+              duty = 17.106f;
+            } else {
+              if (id(auto_last_pm) >= 0.0f && std::fabs(pm - id(auto_last_pm)) <= 1.5f) {
+                pm = id(auto_last_pm);
+              } else {
+                id(auto_last_pm) = pm;
+              }
+
+              if (pm < 11.0f) {
+                duty = 10.264f + (17.106f - 10.264f) * pm / 10.0f;
+              } else if (pm <= 26.0f) {
+                duty = 17.106f + (34.213f - 17.106f) * (pm - 10.0f) / 16.0f;
+              } else if (pm <= 50.0f) {
+                duty = 34.213f + (65.494f - 34.213f) * (pm - 26.0f) / 24.0f;
+              } else {
+                duty = 65.494f;
+              }
+            }
+          } else if (m == 1 || m == 3) {
+            duty = id(manual_duty);
+            if (m == 3 && duty > id(night_max_duty)) {
+              duty = id(night_max_duty);
+            }
+          }
+
+          if (duty > id(fan_max_duty)) duty = id(fan_max_duty);
+          if (id(fan_fault)) duty = 0.0f;
+          id(target_duty) = duty;
+          if (duty <= 0.5f) {
+            id(suppress_mode_change) = true;
+            id(main_fan).turn_off().perform();
+            id(suppress_mode_change) = false;
+            id(applied_duty) = 0.0f;
+          }
+      # 10 %/s. Ramping instead of jumping keeps the current transient below
+      # the overcurrent threshold; the stock code had to floor its target for
+      # the same reason. mode: restart aborts the loop cleanly when the target
+      # changes, and suppress_mode_change is only held inside one step.
+      - while:
+          condition:
+            lambda: |-
+              const float target = id(fan_fault) ? 0.0f : id(target_duty);
+              return std::fabs(id(applied_duty) - target) > 0.5f;
+          then:
+            - lambda: |-
+                const float target = id(fan_fault) ? 0.0f : id(target_duty);
+                float next = id(applied_duty);
+                const float step = 2.0f;   // percent per 200 ms
+                if (next < target) {
+                  next += step;
+                  if (next > target) next = target;
+                } else {
+                  next -= step;
+                  if (next < target) next = target;
+                }
+                id(applied_duty) = next;
+                id(suppress_mode_change) = true;
+                if (next <= 0.5f) {
+                  id(main_fan).turn_off().perform();
+                  id(applied_duty) = 0.0f;
+                } else {
+                  auto call = id(main_fan).turn_on();
+                  call.set_speed((int) (next + 0.5f));
+                  call.perform();
+                }
+                id(suppress_mode_change) = false;
+            - delay: 200ms
+      - if:
+          condition:
+            lambda: 'return !id(main_fan).state;'
+          then:
+            - lambda: 'id(ionizer_was_on) = id(ionizer_sw).state;'
+            - switch.turn_off: ionizer_sw
+            # Set after the switch call so its on_turn_off trigger does not
+            # clear the intent we just recorded.
+            - lambda: 'id(ionizer_resume) = id(ionizer_was_on);'
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(ionizer_resume);'
+                then:
+                  - lambda: 'id(ionizer_resume) = false;'
+                  - switch.turn_on: ionizer_sw
+
+  - id: apply_lamps
+    mode: restart
+    then:
+      - lambda: |-
+          const int m = id(mode);
+          const bool awake = m != 0;
+          const float duty = id(manual_duty);
+
+          auto set_lamp = [](auto *lamp, bool on) {
+            auto call = lamp->make_call();
+            call.set_state(on);
+            call.perform();
+          };
+
+          // Nearest stock lamp to the current duty. Stock lit Speed 1 at 17.1 %,
+          // Speed 2 at 34.2 % and Speed 3 at 65.5 %, so put the boundaries
+          // halfway between those anchors. Manual duty is continuous, unlike
+          // stock's four fixed speeds.
+          set_lamp(id(ui_speed1), awake && m == 1 && duty > 0.5f && duty < 25.6f);
+          set_lamp(id(ui_speed2), awake && m == 1 && duty >= 25.6f && duty < 49.8f);
+          set_lamp(id(ui_speed3), awake && m == 1 && duty >= 49.8f);
+          set_lamp(id(ui_auto),   awake && m == 2);
+          set_lamp(id(ui_sleep),  awake && m == 3);
+
+          const float pct = 100.0f * id(filter_used_ug) / ${filter_capacity_ug}.0f;
+          set_lamp(id(ui_filter), awake && pct >= 100.0f);
+
+          const bool night = (m == 3);
+          if (night) {
+            const float b = id(night_brightness);
+            if (b <= 0.0f) {
+              id(panel_brightness).turn_off().perform();
+            } else {
+              auto call = id(panel_brightness).turn_on();
+              call.set_brightness(b / 100.0f);
+              call.perform();
+            }
+          } else if (id(night_active)) {
+            const float b = id(normal_brightness);
+            if (!id(normal_panel_on) || b <= 0.0f) {
+              id(panel_brightness).turn_off().perform();
+            } else {
+              auto call = id(panel_brightness).turn_on();
+              call.set_brightness(b / 100.0f);
+              call.perform();
+            }
+          }
+          id(night_active) = night;
+
+          // Stock switches the AQ ring off in standby and night mode and brings
+          // it back when the unit returns to a normal mode.
+          if (m == 0 || night) {
+            if (id(status_led).remote_values.is_on()) {
+              id(status_led_was_on) = true;
+              id(status_led).turn_off().perform();
+            }
+          } else if (id(status_led_was_on)) {
+            id(status_led_was_on) = false;
+            id(status_led).turn_on().perform();
+          }
+
+  # Power pad short press: toggle standby, restoring the previous mode on wake.
+  - id: power_toggle
+    then:
+      - if:
+          condition:
+            lambda: 'return id(child_lock);'
+          then:
+            - logger.log:
+                format: "power pad ignored: child lock"
+                level: WARN
+            - script.execute: blink_locked
+          else:
+            - lambda: |-
+                if (id(mode) != 0) {
+                  id(prev_mode) = id(mode);
+                  id(mode) = 0;
+                  ESP_LOGI("power", "standby");
+                } else {
+                  id(mode) = id(prev_mode);
+                  if (id(mode) == 0) id(mode) = 1;
+                  if (id(mode) == 1 && id(manual_duty) <= 0.5f) {
+                    id(manual_duty) = 17.106f;
+                  }
+                  ESP_LOGI("power", "wake to mode %d", id(mode));
+                }
+                id(auto_last_pm) = -1.0f;
+            - script.execute: sync_fan
+            - script.execute: apply_lamps
+
+  # Fan pad short press. Reproduces the stock cycle:
+  #   off -> auto -> night -> last manual duty
+  #   manual: next stock preset above the current duty, then off.
+  # The pad still steps through stock values, but a duty set from Home
+  # Assistant can be anything and is left alone until the pad is used.
+  - id: fan_button
+    then:
+      - if:
+          condition:
+            lambda: 'return id(child_lock);'
+          then:
+            - script.execute: blink_locked
+          else:
+            - lambda: |-
+                const int m = id(mode);
+                if (m == 0) return;   // stock ignores the fan pad in standby
+
+                if (m == 2) {
+                  id(normal_panel_on) = id(panel_brightness).remote_values.is_on();
+                  if (id(normal_panel_on)) {
+                    id(normal_brightness) = id(panel_brightness).remote_values.get_brightness() * 100.0f;
+                  }
+                  id(mode) = 3;
+                  if (id(manual_duty) <= 0.5f) id(manual_duty) = 17.106f;
+                } else if (m == 3) {
+                  id(mode) = 1;
+                } else {
+                  const float d = id(manual_duty);
+                  if (d <= 0.5f) {
+                    id(manual_duty) = 17.106f;
+                    id(mode) = 2;
+                    id(auto_last_pm) = -1.0f;
+                  } else if (d < 17.106f) {
+                    id(manual_duty) = 17.106f;
+                  } else if (d < 34.213f) {
+                    id(manual_duty) = 34.213f;
+                  } else if (d < 65.494f) {
+                    id(manual_duty) = 65.494f;
+                  } else {
+                    id(manual_duty) = 0.0f;
+                  }
+                }
+            - script.execute: sync_fan
+            - script.execute: apply_lamps
+
+  # Power held 5-10 s toggles child lock, as stock does.
+  - id: toggle_child_lock
+    then:
+      - lambda: |-
+          id(child_lock) = !id(child_lock);
+          ESP_LOGI("buttons", "child lock %s", id(child_lock) ? "on" : "off");
+      - script.execute: apply_lamps
+
+  # Child-lock feedback: stock blinks the speed lamps and ignores the press.
+  - id: blink_locked
+    then:
+      - repeat:
+          count: 2
+          then:
+            - light.turn_on: ui_speed1
+            - light.turn_on: ui_speed2
+            - light.turn_on: ui_speed3
+            - delay: 150ms
+            - light.turn_off: ui_speed1
+            - light.turn_off: ui_speed2
+            - light.turn_off: ui_speed3
+            - delay: 150ms
+      - script.execute: apply_lamps
+
+  # Stock blinks the red Filter lamp three times before clearing the counter,
+  # but only when awake and not in night mode.
+  - id: filter_long_press
+    then:
+      - if:
+          condition:
+            lambda: 'return id(child_lock);'
+          then:
+            - script.execute: blink_locked
+          else:
+            - if:
+                condition:
+                  lambda: 'return id(mode) == 1 || id(mode) == 2;'
+                then:
+                  - repeat:
+                      count: 3
+                      then:
+                        - light.turn_on: ui_filter
+                        - delay: 150ms
+                        - light.turn_off: ui_filter
+                        - delay: 150ms
+            - script.execute: reset_filter
+
 # Filter life -- a faithful port of the stock algorithm.
 #
 #   once per minute, while the fan runs:
@@ -309,38 +861,40 @@ fan:
 # operation, depending on usage and your air quality conditions." The clamps
 # are what produce that documented range.
 #
-# This was tried as a physical mass integral instead, without the clamp. Do
-# not repeat that: it gave 26 days at pm=35, seven times outside the
-# manufacturer's stated range. PM2.5 is a poor proxy for total dust load
-# (coarse dust, lint and dander dominate the mass and no sensor here sees
-# them), which is exactly what the clamp and the COEFF floor compensate for.
+# PM2.5 is a poor proxy for total dust load, which is what the clamp and the
+# COEFF floor compensate for.
 #
 # COEFF holds the effective concentration near 15-22 ug/m3 at low readings, so
 # the filter still ages in clean air -- and because of that floor this works
 # correctly even while the PM sensor reads nothing.
-# ---------------------------------------------------------------------------
 interval:
   - interval: 60s
     then:
       - lambda: |-
+          if (id(mode) == 0) return;
           if (!id(main_fan).state) return;
-          const int duty = (int) id(main_fan).speed;
-          if (duty <= 0) return;
 
-          // AIRFLOW[band] in m3/h for filter type 1. The firmware really does
-          // work in m3/h: it divides by 3600 and multiplies by 60, converting
-          // to m3 per minute. Bands are 1-10 / 11-35 / 36-70 / 71-100 % duty.
+          // Stock bands its airflow on its 1-100 speed value. With a continuous
+          // duty the duty itself is the closest equivalent: 1-10 / 11-35 /
+          // 36-70 / 71+. This applies in manual mode and to auto's computed
+          // duty alike.
+          const float speed = id(main_fan).speed;
+          if (speed <= 0.0f) return;
+
           int airflow;
-          if      (duty <= 10) airflow = 70;
-          else if (duty <= 35) airflow = 140;
-          else if (duty <= 70) airflow = 210;
-          else                 airflow = 315;
+          if      (speed <= 10.0f) airflow = 70;
+          else if (speed <= 35.0f) airflow = 140;
+          else if (speed <= 70.0f) airflow = 210;
+          else                     airflow = 315;
 
           static const float COEFF[22] = {
             1.0f, 15.3f, 7.6f, 5.1f, 3.8f, 3.7f, 3.2f, 2.9f, 2.5f, 2.3f, 2.0f,
             1.9f, 1.7f, 1.6f, 1.5f, 1.4f, 1.3f, 1.2f, 1.2f, 1.1f, 1.1f, 1.1f };
 
-          float pmf = id(pm2_5).state;
+          // A dead sensor must not keep ageing the filter at its last reading.
+          const bool pm_fresh = id(last_pm_ms) != 0 &&
+                                (millis() - id(last_pm_ms)) < 120000u;
+          float pmf = pm_fresh ? id(pm2_5).state : 0.0f;
           if (std::isnan(pmf) || pmf < 0.0f) pmf = 0.0f;
           const int pm = (int) (pmf + 0.5f);
           const float coeff = (pm >= 22) ? 1.0f : COEFF[pm];
@@ -350,65 +904,53 @@ interval:
           if (inc < 18.0f) inc = 18.0f;
           id(filter_used_ug) += inc;
 
-script:
-  # Filter reset -- stock does this on a long press of the fan pad.
-  - id: reset_filter
+  # Safety net for auto mode when the PM sensor stops producing values.
+  - interval: 30s
     then:
-      - lambda: 'id(filter_used_ug) = 0.0f;'
-      - logger.log:
-          format: "filter life reset"
-          level: INFO
+      - if:
+          condition:
+            lambda: 'return id(mode) == 2;'
+          then:
+            - script.execute: sync_fan
 
-  # Fan preset cycling for the physical Fan pad: 1 -> 11 -> 51 -> 91 -> 1 %.
-  # These are stock's own four presets (Sleep / Speed 1 / Speed 2 / Speed 3),
-  # so the panel lamps line up with the button exactly as they used to. From
-  # off, or from any intermediate slider value, it jumps to the next preset
-  # above the current speed.
-  - id: cycle_fan_speed
-    mode: single
+  # Fan stall detection. The tach updates every 5 s; requiring three low
+  # readings gives 30 s of grace after a start before latching a fault.
+  - interval: 10s
     then:
       - lambda: |-
-          static const int PRESETS[4] = {1, 11, 51, 91};
-          const int cur = id(main_fan).state ? (int) id(main_fan).speed : -1;
-          int next = PRESETS[0];            // wraps here when past the last
-          for (int i = 0; i < 4; i++) {
-            if (PRESETS[i] > cur) { next = PRESETS[i]; break; }
+          if (id(fan_fault)) {
+            id(stall_count) = 0;
+            return;
           }
-          auto call = id(main_fan).turn_on();
-          call.set_speed(next);
-          call.perform();
-
-  - id: update_speed_lamps
-    mode: restart
-    then:
+          // Below the stock minimum duty the motor may not turn at all by
+          // design, so only monitor from 10 % upward.
+          if (!id(main_fan).state || id(main_fan).speed < 10.0f) {
+            id(stall_count) = 0;
+            return;
+          }
+          const float rpm = id(fan_tach).state;
+          if (!std::isnan(rpm) && rpm >= 50.0f) {
+            id(stall_count) = 0;
+            return;
+          }
+          id(stall_count)++;
+          if (id(stall_count) >= 3) {
+            id(stall_count) = 0;
+            id(fan_fault) = true;
+            id(fault_reason) = "stall";
+            id(target_duty) = 0.0f;
+            id(applied_duty) = 0.0f;
+            ESP_LOGE("fan", "FAN STALL: no tacho while running, fan stopped");
+            id(suppress_mode_change) = true;
+            id(main_fan).turn_off().perform();
+            id(suppress_mode_change) = false;
+            id(apply_lamps).execute();
+          }
       - if:
           condition:
-            lambda: 'return id(main_fan).state && id(main_fan).speed >= 1 && id(main_fan).speed < 6;'
+            lambda: 'return id(fan_fault);'
           then:
-            - light.turn_on: ui_sleep
-          else:
-            - light.turn_off: ui_sleep
-      - if:
-          condition:
-            lambda: 'return id(main_fan).state && id(main_fan).speed >= 6 && id(main_fan).speed < 31;'
-          then:
-            - light.turn_on: ui_speed1
-          else:
-            - light.turn_off: ui_speed1
-      - if:
-          condition:
-            lambda: 'return id(main_fan).state && id(main_fan).speed >= 31 && id(main_fan).speed < 71;'
-          then:
-            - light.turn_on: ui_speed2
-          else:
-            - light.turn_off: ui_speed2
-      - if:
-          condition:
-            lambda: 'return id(main_fan).state && id(main_fan).speed >= 71;'
-          then:
-            - light.turn_on: ui_speed3
-          else:
-            - light.turn_off: ui_speed3
+            - switch.turn_off: ionizer_sw
 
 light:
   - platform: rgb
@@ -436,8 +978,9 @@ light:
   # The six driver-fed lamps need entities, or the outputs above are declared
   # but unreachable. All are gated by Panel Brightness above.
   #
-  # Nothing drives these automatically -- they are plain indicators. Point an
-  # automation at them if you want the front panel to reflect fan state again.
+  # apply_lamps drives them from the current mode, reproducing the stock panel:
+  # one speed lamp in manual mode, Auto in auto mode, Sleep in night mode, and
+  # the red Filter lamp whenever the filter is exhausted.
   - platform: binary
     name: Lamp Speed 1
     id: ui_speed1
@@ -455,6 +998,7 @@ light:
     restore_mode: RESTORE_DEFAULT_OFF
   - platform: binary
     name: Lamp Auto
+    id: ui_auto
     output: lamp_auto
     restore_mode: RESTORE_DEFAULT_OFF
   - platform: binary
@@ -473,8 +1017,106 @@ light:
 switch:
   - platform: output
     name: Ionizer
+    id: ionizer_sw
     output: ionizer_output
     restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - lambda: 'id(ionizer_resume) = false;'
+    on_turn_off:
+      - lambda: |-
+          // A user turning it off while the fan is stopped cancels the intent
+          // recorded by the interlock.
+          if (!id(main_fan).state) id(ionizer_resume) = false;
+
+  # Stock toggles this with a 5-10 s hold of the power pad. While locked, the
+  # fan pad and the mode changes are ignored and the speed lamps blink.
+  - platform: template
+    name: Child Lock
+    id: child_lock_sw
+    icon: mdi:lock
+    lambda: 'return id(child_lock);'
+    turn_on_action:
+      - lambda: 'id(child_lock) = true;'
+    turn_off_action:
+      - lambda: 'id(child_lock) = false;'
+
+number:
+  - platform: template
+    name: Night Brightness
+    id: night_brightness_num
+    icon: mdi:brightness-4
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 30
+    set_action:
+      - lambda: |-
+          id(night_brightness) = x;
+          if (id(mode) == 3) id(apply_lamps).execute();
+
+  - platform: template
+    name: Night Max Fan Speed
+    id: night_max_duty_num
+    icon: mdi:fan-chevron-down
+    unit_of_measurement: "%"
+    min_value: 0
+    max_value: 100
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 34
+    set_action:
+      - lambda: |-
+          id(night_max_duty) = x;
+          if (id(mode) == 3) id(sync_fan).execute();
+
+  # Hard ceiling applied to every mode, including Auto and manual. Stock capped
+  # its fan curve at 91 speed = 65.5 % duty; the default here leaves the full
+  # range available, so lower it if the installation needs a quieter limit.
+  - platform: template
+    name: Fan Max Duty
+    id: fan_max_duty_num
+    icon: mdi:speedometer
+    unit_of_measurement: "%"
+    min_value: 1
+    max_value: 100
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 100
+    entity_category: config
+    set_action:
+      - lambda: |-
+          id(fan_max_duty) = x;
+          if (id(mode) != 0) id(sync_fan).execute();
+
+select:
+  # Home Assistant exposes this as a normal mode selector. Polling keeps it in
+  # sync when the physical fan/power pads change the mode.
+  - platform: template
+    name: Mode
+    id: mode_select
+    icon: mdi:state-machine
+    options:
+      - Standby
+      - Manual
+      - Auto
+      - Night
+    update_interval: 1s
+    lambda: |-
+      switch (id(mode)) {
+        case 0: return std::string("Standby");
+        case 2: return std::string("Auto");
+        case 3: return std::string("Night");
+        default: return std::string("Manual");
+      }
+    set_action:
+      - script.execute:
+          id: set_mode
+          target: !lambda 'return x.str();'
 
 button:
   # Clean restart. Matters for testing persistence: shutdown flushes pending
@@ -489,20 +1131,39 @@ button:
     on_press:
       - script.execute: reset_filter
 
+  - platform: template
+    name: Reset Fan Fault
+    icon: mdi:fan-alert
+    on_press:
+      - script.execute: reset_fan_fault
 
-# ---------------------------------------------------------------------------
 # Buttons -- capacitive touch pads, not mechanical switches. An ICMAN SC02A
 # (SOP-8, 2-channel capacitive touch sensor) sits between the pads and the
 # ESP32 and drives these two GPIOs push-pull, which is why no pull-up is
 # configured. Active low.
 #
+# Hold times are the stock firmware's own:
+#   power  <5 s   toggle standby
+#          5-10 s  toggle child lock
+#          10-15 s no action
+#          15-30 s stock factory reset -- deliberately NOT reproduced
+#   fan    <5 s   next mode / speed
+#          5-15 s  no action
+#          15-30 s reset filter life
+#
 # [GAP] Stock also writes three I2C config registers to the SC02A at boot
 # (see the I2C note below). This config does not, so the touch front-end runs
 # on its power-on defaults. If button sensitivity is wrong, that is the first
 # thing to look at.
-# ---------------------------------------------------------------------------
 binary_sensor:
-  # Power pad -- toggles the fan on/off.
+  # Latched overcurrent or stall fault. The fan refuses to run until this is
+  # cleared with the Reset Fan Fault button or the reset_fault API action.
+  - platform: template
+    name: Fan Fault
+    id: fan_fault_bs
+    device_class: problem
+    lambda: 'return id(fan_fault);'
+
   - platform: gpio
     name: Power Button
     id: btn_power
@@ -511,12 +1172,30 @@ binary_sensor:
       inverted: true
     filters:
       - delayed_on_off: 50ms
-    on_press:
-      - fan.toggle: main_fan
+    # Actions fire on release, which is how the stock pad distinguishes a tap
+    # from a hold.
+    on_click:
+      - min_length: 50ms
+        max_length: 4999ms
+        then:
+          - script.execute: power_toggle
+      - min_length: 5s
+        max_length: 10s
+        then:
+          - script.execute: toggle_child_lock
+      - min_length: 10s
+        max_length: 15s
+        then:
+          - logger.log:
+              format: "power hold 10-15 s: no action"
+              level: INFO
+      - min_length: 15s
+        max_length: 30s
+        then:
+          - logger.log:
+              format: "power hold 15-30 s: stock factory reset not reproduced"
+              level: WARN
 
-  # Fan pad -- steps through the four original speed presets. The Home
-  # Assistant slider stays continuous; this just gives the physical button its
-  # old behaviour back.
   - platform: gpio
     name: Fan Button
     id: btn_fan
@@ -525,26 +1204,22 @@ binary_sensor:
       inverted: true
     filters:
       - delayed_on_off: 50ms
-    # Short press cycles speed; a 15 s hold resets filter life, as stock does.
-    # Uses on_click rather than on_press so the two can be told apart -- the
-    # speed change therefore lands on release, not on touch.
     on_click:
       - min_length: 50ms
-        max_length: 1s
+        max_length: 4999ms
         then:
-          - script.execute: cycle_fan_speed
-      # The manual specifies an "extra long press" of ~15 s for filter reset,
-      # confirmed against the stock UI. Deliberately awkward so it cannot be
-      # triggered by accident.
+          - script.execute: fan_button
+      - min_length: 5s
+        max_length: 15s
+        then:
+          - logger.log:
+              format: "fan hold 5-15 s: no action"
+              level: INFO
       - min_length: 15s
-        max_length: 25s
+        max_length: 30s
         then:
-          - script.execute: reset_filter
+          - script.execute: filter_long_press
 
-# (cycle_fan_speed lives in the script: block further up, next to
-#  update_speed_lamps -- ESPHome allows only one top-level script: key.)
-
-# ---------------------------------------------------------------------------
 # Particulate sensor -- UART1, TX GPIO26 / RX GPIO34, 9600 8N1.
 #
 # The part is a Cubic PM1003 (stock tags it MCU_PM1003ph), but it speaks the
@@ -559,7 +1234,6 @@ binary_sensor:
 # One difference, in stock's favour to know about but not to copy: stock
 # computes DF3*255 + DF4 where the standard is DF3*256 + DF4. Identical below
 # 256 ug/m3; above that stock reads ~0.4 % low. ESPHome's is correct.
-# ---------------------------------------------------------------------------
 #
 # If PM2.5 reads NA it is NOT a protocol problem (see above -- request,
 # header, length and checksum all match stock exactly). ESPHome does poll:
@@ -581,6 +1255,25 @@ text_sensor:
       if (x <= 35.0f)    return {"Moderate"};
       if (x <= 50.0f)    return {"Polluted"};
       return {"Very polluted"};
+
+  - platform: template
+    name: Operating Mode
+    icon: mdi:state-machine
+    update_interval: 5s
+    lambda: |-
+      switch (id(mode)) {
+        case 0: return {"Standby"};
+        case 2: return {"Auto"};
+        case 3: return {"Night"};
+        default: return {"Manual"};
+      }
+
+  - platform: template
+    name: Fan Fault Reason
+    icon: mdi:fan-alert
+    entity_category: diagnostic
+    update_interval: 5s
+    lambda: 'return id(fault_reason);'
 
 uart:
   id: pm_uart
@@ -615,6 +1308,8 @@ sensor:
       on_value:
         then:
           - lambda: |-
+              id(last_pm_ms) = millis();
+
               // aq_mapping table, row for type 1 (this unit):
               //   0 white  1 blue  2 green  3 yellow  4 orange  5 red
               // index 0 is the "no reading" colour.
@@ -635,6 +1330,13 @@ sensor:
               auto call = id(status_led).make_call();
               call.set_rgb(R[idx], G[idx], B[idx]);
               call.perform();
+          # Auto mode re-evaluates on every PM2.5 sample, like the stock
+          # periodic sensor task does.
+          - if:
+              condition:
+                lambda: 'return id(mode) == 2;'
+              then:
+                - script.execute: sync_fan
 
   # Fan tachometer. Stock captures the negative edge; the equivalent signal is
   # labelled "FG" on a sibling board, i.e. a conventional tach output.
@@ -686,25 +1388,39 @@ sensor:
     # above steady state (1.80 V observed going 5 % -> 90 %, against a 1.52 V
     # steady maximum). That transient is over long before 6 s.
     #
-    # Like stock, only checked while the fan is actually running.
+    # Like stock, only checked while the fan is actually running. Unlike stock,
+    # the cut-out latches: auto mode would otherwise restart the fan on its next
+    # 30 s pass and trip again. Clear it from Home Assistant or the Reset Fan
+    # Fault button.
     on_value:
       then:
         - lambda: |-
-            if (id(main_fan).state && x > ${overcurrent_volts}) {
-              id(oc_strikes) += 1;
-            } else {
+            if (id(fan_fault) || !id(main_fan).state) {
               id(oc_strikes) = 0;
+              return;
             }
+            if (x <= ${overcurrent_volts}) {
+              id(oc_strikes) = 0;
+              return;
+            }
+            id(oc_strikes)++;
+            if (id(oc_strikes) < 3) return;
+
+            id(oc_strikes) = 0;
+            id(fan_fault) = true;
+            id(fault_reason) = "overcurrent";
+            id(target_duty) = 0.0f;
+            id(applied_duty) = 0.0f;
+            ESP_LOGE("fan", "FAN OVERCURRENT: %.2f V above %s V for 6 s - latched",
+                     x, "${overcurrent_volts}");
+            id(suppress_mode_change) = true;
+            id(main_fan).turn_off().perform();
+            id(suppress_mode_change) = false;
         - if:
             condition:
-              lambda: 'return id(oc_strikes) >= 3;'
+              lambda: 'return id(fan_fault);'
             then:
-              - fan.turn_off: main_fan
-              - lambda: 'id(oc_strikes) = 0;'
-              - logger.log:
-                  format: "FAN OVERCURRENT: %.2f V above %s V for 6 s - fan stopped"
-                  args: ['id(fan_current).state', '"${overcurrent_volts}"']
-                  level: ERROR
+              - switch.turn_off: ionizer_sw
 
   # Filter life, as a percentage of capacity consumed.
   - platform: template
@@ -717,13 +1433,7 @@ sensor:
     lambda: 'return 100.0f * id(filter_used_ug) / ${filter_capacity_ug}.0f;'
     on_value:
       then:
-        - if:
-            condition:
-              lambda: 'return x >= 100.0f;'
-            then:
-              - light.turn_on: ui_filter
-            else:
-              - light.turn_off: ui_filter
+        - script.execute: apply_lamps
 
   # The raw accumulator behind Filter Used.
   - platform: template
@@ -742,14 +1452,12 @@ sensor:
     attenuation: 6db
     update_interval: 10s
 
-# ---------------------------------------------------------------------------
 # NOT included, deliberately:
 #
 #   I2C1 (SDA GPIO0 / SCL GPIO5, 100 kHz). Two devices:
 #
 #     0x54 -- 24C32A EEPROM (32-byte pages, 16-bit word address). Offset 0x100
-#             holds a 39-byte PERSISTENT DEVICE STATE block (not sensor
-#             calibration -- an earlier reading of this was wrong):
+#             holds a 39-byte PERSISTENT DEVICE STATE block:
 #               0x104 fan speed      0x107 filter_capacity_used  (4 B)
 #               0x105 brightness     0x10B filter_capacity_total (4 B)
 #               0x106 night bright.  0x10F filter_mass_backlog   (4 B)
@@ -770,32 +1478,31 @@ sensor:
 #       frequency: 100kHz
 #       scan: true
 #
-#   Filter-life tracking is not reproduced. It is measured in accumulated
-#   micrograms, not hours, and lives in the EEPROM above (used/total/backlog);
-#   stock resets it on a long press of the fan pad and lights Lamp Filter when
-#   exhausted.
+#   Filter-life tracking in this config uses its own NVS accumulator (see
+#   filter_used_ug). The EEPROM's used/total/backlog copy is deliberately left
+#   untouched, so flashing does not destroy the stock device's count, but the
+#   two counts do not follow each other.
 #
 #   ADC1_CH3 (GPIO39) is configured by stock but never read on this variant.
-# ---------------------------------------------------------------------------
 
-# ---------------------------------------------------------------------------
-# Status
+# Hardware-confirmed: both touch pads, fan (PWM,
+# enable and tacho at 6 pulses/rev), RGB colour order, indicator, panel
+# brightness, all six panel lamps, ionizer, NVS persistence, and the fan
+# current curve (1 % 0.11 V / 11 % 0.11 V / 51 % 0.51 V / 91 % 1.49 V /
+# 100 % 1.51 V).
 #
-# Confirmed on hardware: both touch pads, fan (PWM + enable + tacho at 6
-# pulses/rev), RGB colour order, indicator, panel brightness, all six panel
-# lamps, ionizer, NVS persistence, and the fan current curve
-# (1 % 0.11 V / 11 % 0.11 V / 51 % 0.51 V / 91 % 1.49 V / 100 % 1.51 V).
+# NOT hardware-confirmed: the mode state machine (standby, manual, auto, night,
+# child lock, filter reset), the Home Assistant Mode select and services, and
+# the safety layers (fault latch, stall detection, PM staleness fallback, duty
+# ramp, Fan Max Duty).
 #
 # Open:
-#   - PM2.5 reads 0. The protocol is verified working (valid frames, checksum
-#     correct, and stock parses the same two bytes), so this is airflow or
-#     genuinely clean air rather than a driver problem. Positive control: run
-#     the fan, wait past the 60 s stock warm-up, then hold incense or a just-
-#     blown-out match near the intake and watch for a jump.
-#   - Q2 (chip pin 9) is unused by stock; never driven, purpose unknown.
-#   - The 1.72 V overcurrent limit is the firmware constant for motor type 1.
-#     Stock divides the ADC reading by 1.10 before comparing, which would put
-#     the real trip nearer 1.89 V -- that float call could not be decoded with
-#     confidence, so 1.72 V is used: conservative, trips earlier, never later.
-#   - The uart debug block above is diagnostic; remove it once PM2.5 reads.
-# ---------------------------------------------------------------------------
+#   - PM2.5 reads 0. The protocol works (valid frames, correct checksum, stock
+#     parses the same bytes), so this is airflow or clean air rather than a
+#     driver bug. Positive control: run the fan past the 60 s warm-up, then
+#     hold incense or a just-blown-out match near the intake.
+#   - Q2 (chip pin 9) is unused by stock; purpose unknown.
+#   - 1.72 V is the firmware constant for motor type 1. Stock divides the ADC
+#     reading by 1.10 before comparing, which would put the trip nearer 1.89 V.
+#     That float call could not be decoded with confidence, so 1.72 V is used:
+#     conservative, trips earlier, never later.
