@@ -78,6 +78,9 @@ esp32:
       CONFIG_PARTITION_TABLE_OFFSET: "0x9000"
       CONFIG_SECURE_FLASH_ENC_ENABLED: y
       CONFIG_SECURE_FLASH_ENCRYPTION_MODE_DEVELOPMENT: y
+      # The stock partition table stores NVS encrypted with the nvs_keys
+      # partition. Without this the app cannot open its NVS handle.
+      CONFIG_NVS_ENCRYPTION: y
       CONFIG_NVS_COMPATIBLE_PRE_V4_3_ENCRYPTION_FLAG: y
       # Bootloader size must be small enough to compile, but this won't ever
       # be flashed, so it doesn't really matter
