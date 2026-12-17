@@ -957,16 +957,18 @@ interval:
 
 light:
   - platform: rgb
-    name: Status LED
+    name: Air Quality LED
     id: status_led
     red: rgb_r
     green: rgb_g
     blue: rgb_b
     restore_mode: RESTORE_DEFAULT_ON
+    disabled_by_default: true
   - platform: monochromatic
-    name: Indicator
+    name: Red Indicator LED
     output: indicator_pwm
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
   # NOT an independent lamp. Confirmed on hardware: the driver's COM pin (the
   # supply rail for all ten open-drain channels) is fed from this PWM, so this
   # is the MASTER BRIGHTNESS for the whole lamp bank -- no lamp lights while
@@ -979,43 +981,46 @@ light:
     restore_mode: RESTORE_DEFAULT_ON
 
   # The six driver-fed lamps need entities, or the outputs above are declared
-  # but unreachable. All are gated by Panel Brightness above.
-  #
-  # apply_lamps drives them from the current mode, reproducing the stock panel:
-  # one speed lamp in manual mode, Auto in auto mode, Sleep in night mode, and
-  # the red Filter lamp whenever the filter is exhausted.
+  # but unreachable. All are gated by Panel Brightness above. Hidden from the
+  # Home Assistant UI by default; apply_lamps drives them.
   - platform: binary
-    name: Lamp Speed 1
+    name: Speed 1 LED
     id: ui_speed1
     output: lamp_speed1
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
   - platform: binary
-    name: Lamp Speed 2
+    name: Speed 2 LED
     id: ui_speed2
     output: lamp_speed2
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
   - platform: binary
-    name: Lamp Speed 3
+    name: Speed 3 LED
     id: ui_speed3
     output: lamp_speed3
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
   - platform: binary
-    name: Lamp Auto
+    name: Auto LED
     id: ui_auto
     output: lamp_auto
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
   - platform: binary
-    name: Lamp Sleep
+    name: Sleep LED
     id: ui_sleep
     output: lamp_sleep
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
   # Red LED. The firmware lights exactly this index on the filter-exhausted
   # path (log string "=========FILTER WARNING!").
   - platform: binary
-    name: Lamp Filter
+    name: Filter LED
     id: ui_filter
     output: lamp_filter
     restore_mode: RESTORE_DEFAULT_OFF
+    disabled_by_default: true
 
 switch:
   - platform: output
@@ -1037,6 +1042,7 @@ switch:
     name: Child Lock
     id: child_lock_sw
     icon: mdi:lock
+    entity_category: config
     lambda: 'return id(child_lock);'
     turn_on_action:
       - lambda: 'id(child_lock) = true;'
@@ -1048,6 +1054,7 @@ number:
     name: Night Brightness
     id: night_brightness_num
     icon: mdi:brightness-4
+    entity_category: config
     unit_of_measurement: "%"
     min_value: 0
     max_value: 100
@@ -1064,6 +1071,7 @@ number:
     name: Night Max Fan Speed
     id: night_max_duty_num
     icon: mdi:fan-chevron-down
+    entity_category: config
     unit_of_measurement: "%"
     min_value: 0
     max_value: 100
@@ -1137,6 +1145,7 @@ button:
   - platform: template
     name: Reset Fan Fault
     icon: mdi:fan-alert
+    entity_category: config
     on_press:
       - script.execute: reset_fan_fault
 
